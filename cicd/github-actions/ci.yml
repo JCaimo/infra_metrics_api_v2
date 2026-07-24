@@ -1,0 +1,335 @@
+# Pipeline de integración continua.
+#
+# Corre en cada push y PR. NO despliega: sólo valida y publica el artefacto.
+# El deploy vive en cd.yml y se dispara sólo desde main.
+#
+# Autenticación: OIDC contra AWS, sin claves de acceso de larga vida
+# almacenadas en GitHub. Es el punto de seguridad más importante del pipeline.
+
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REPOSITORY: inframetrics-prod
+  PYTHON_VERSION: "3.12"
+
+permissions:
+  contents: read
+  id-token: write       # necesario para OIDC
+  security-events: write # para subir resultados a GitHub Security
+  pull-requests: write
+
+jobs:
+  # ---------------------------------------------------------------
+  # Etapa 1 — Calidad de código. Rápida, falla temprano.
+  # ---------------------------------------------------------------
+  lint:
+    name: Lint y tipos
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: api/requirements-dev.txt
+
+      - name: Instalar dependencias
+        working-directory: api
+        run: pip install -r requirements-dev.txt
+
+      - name: Ruff (linter)
+        working-directory: api
+        run: ruff check app tests scripts --output-format=github
+
+      - name: Ruff (formato)
+        working-directory: api
+        run: ruff format --check app tests scripts
+
+      - name: Mypy (tipos)
+        working-directory: api
+        run: mypy app --ignore-missing-imports
+        continue-on-error: true  # informativo mientras se completa el tipado
+
+  # ---------------------------------------------------------------
+  # Etapa 2 — Tests con Postgres y Redis reales.
+  # SQLite serviría para los tests unitarios, pero acá queremos
+  # detectar problemas específicos de Postgres (JSONB, ON CONFLICT).
+  # ---------------------------------------------------------------
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: test_db
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: api/requirements-dev.txt
+
+      - name: Instalar dependencias
+        working-directory: api
+        run: pip install -r requirements-dev.txt
+
+      - name: Verificar que las migraciones aplican
+        working-directory: api
+        env:
+          DATABASE_URL: postgresql+asyncpg://test:test@localhost:5432/test_db
+        run: |
+          alembic upgrade head
+          # El downgrade también debe funcionar: es el plan de rollback
+          # de esquema y hay que probarlo, no asumirlo.
+          alembic downgrade base
+          alembic upgrade head
+
+      - name: Detectar drift entre modelos y migraciones
+        working-directory: api
+        env:
+          DATABASE_URL: postgresql+asyncpg://test:test@localhost:5432/test_db
+        run: |
+          # Si alguien cambió un modelo sin generar la migración, esto lo caza.
+          alembic check
+
+      - name: Correr tests
+        working-directory: api
+        env:
+          DATABASE_URL: postgresql+asyncpg://test:test@localhost:5432/test_db
+          REDIS_URL: redis://localhost:6379/0
+          AUTH_ENABLED: "false"
+          RATE_LIMIT_ENABLED: "false"
+        run: pytest -v --cov=app --cov-report=xml --cov-report=term-missing
+
+      - name: Verificar cobertura mínima
+        working-directory: api
+        run: |
+          coverage report --fail-under=70
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage
+          path: api/coverage.xml
+
+  # ---------------------------------------------------------------
+  # Etapa 3 — Seguridad. Corre en paralelo con los tests.
+  # ---------------------------------------------------------------
+  security:
+    name: Análisis de seguridad
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Bandit (código Python)
+        working-directory: api
+        run: |
+          pip install bandit[sarif]
+          bandit -r app -f sarif -o bandit.sarif -ll || true
+
+      - name: pip-audit (dependencias con CVE conocidos)
+        working-directory: api
+        run: |
+          pip install pip-audit
+          pip-audit -r requirements.txt --desc
+
+      - name: Gitleaks (secretos commiteados)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Checkov (IaC)
+        uses: bridgecrewio/checkov-action@master
+        with:
+          directory: iac
+          framework: terraform
+          output_format: sarif
+          output_file_path: checkov.sarif
+          soft_fail: true
+
+      - name: Subir resultados a GitHub Security
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: checkov.sarif
+
+  # ---------------------------------------------------------------
+  # Etapa 4 — Validación de Terraform.
+  # ---------------------------------------------------------------
+  terraform:
+    name: Validar Terraform
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+
+      - name: Formato
+        working-directory: iac
+        run: terraform fmt -check -recursive
+
+      - name: Validar cada módulo
+        working-directory: iac
+        run: |
+          for dir in modules/*/; do
+            echo "::group::Validando $dir"
+            terraform -chdir="$dir" init -backend=false
+            terraform -chdir="$dir" validate
+            echo "::endgroup::"
+          done
+
+      - name: Validar el ambiente prod
+        working-directory: iac/envs/prod
+        run: |
+          terraform init -backend=false
+          terraform validate
+
+      - name: TFLint
+        uses: terraform-linters/setup-tflint@v4
+      - run: |
+          cd iac && tflint --recursive
+
+  # ---------------------------------------------------------------
+  # Etapa 5 — Build y push de imagen.
+  # Sólo en main: no llenamos ECR con imágenes de cada PR.
+  # ---------------------------------------------------------------
+  build:
+    name: Build y push
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [lint, test, security, terraform]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+
+    outputs:
+      image_tag: ${{ steps.meta.outputs.tag }}
+      image_uri: ${{ steps.build.outputs.image_uri }}
+      image_digest: ${{ steps.build.outputs.digest }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Calcular tag
+        id: meta
+        run: |
+          # Tag inmutable basado en el SHA: cada imagen es rastreable a un commit
+          # exacto. Nunca usamos "latest" para desplegar.
+          echo "tag=sha-${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+
+      - name: Configurar credenciales AWS vía OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_CI_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login en ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build y push
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: ./api
+          push: true
+          # ARM64 para correr en Graviton: mismo rendimiento, ~20% menos costo.
+          platforms: linux/arm64
+          tags: |
+            ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ steps.meta.outputs.tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: true
+          sbom: true
+
+      - name: Exportar URI de la imagen
+        run: |
+          echo "image_uri=${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ steps.meta.outputs.tag }}" >> "$GITHUB_OUTPUT"
+
+      - name: Escanear la imagen con Trivy
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ steps.meta.outputs.tag }}
+          format: sarif
+          output: trivy.sarif
+          severity: CRITICAL,HIGH
+          # Falla el build si hay vulnerabilidades críticas con fix disponible.
+          exit-code: "1"
+          ignore-unfixed: true
+
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: trivy.sarif
+
+  # ---------------------------------------------------------------
+  # Etapa 6 — Dispara el deploy.
+  # ---------------------------------------------------------------
+  trigger-deploy:
+    name: Disparar deploy
+    runs-on: ubuntu-latest
+    needs: [build]
+    if: github.ref == 'refs/heads/main'
+
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.actions.createWorkflowDispatch({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: 'cd.yml',
+              ref: 'main',
+              inputs: {
+                image_tag: '${{ needs.build.outputs.image_tag }}',
+                environment: 'production'
+              }
+            });

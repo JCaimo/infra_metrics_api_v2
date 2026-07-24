@@ -1,0 +1,87 @@
+name: infra-metrics-api
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: infra
+      POSTGRES_PASSWORD: infra
+      POSTGRES_DB: infra_metrics
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U infra -d infra_metrics"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  cache:
+    image: redis:7-alpine
+    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Corre migraciones y sale. La API espera a que termine con éxito.
+  migrate:
+    build: .
+    command: alembic upgrade head
+    environment:
+      DATABASE_URL: postgresql+asyncpg://infra:infra@db:5432/infra_metrics
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      ENVIRONMENT: local
+      LOG_LEVEL: INFO
+      DATABASE_URL: postgresql+asyncpg://infra:infra@db:5432/infra_metrics
+      REDIS_URL: redis://cache:6379/0
+      # Sólo para local. En AWS estas keys vienen de Secrets Manager.
+      API_KEYS: local-reader-key:reader,local-writer-key:writer,local-admin-key:admin
+      WEB_CONCURRENCY: 2
+      # Sin esto, /metrics devuelve los contadores de UN worker al azar.
+      PROMETHEUS_MULTIPROC_DIR: /tmp/prometheus_multiproc
+    depends_on:
+      db:
+        condition: service_healthy
+      cache:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health/live"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 20s
+
+  # Perfil opcional: carga datos de ejemplo y precomputa las ventanas.
+  # docker compose --profile seed up seed
+  seed:
+    build: .
+    command: >
+      sh -c "python -m scripts.seed &&
+             python -m app.jobs.precompute --days 90"
+    environment:
+      DATABASE_URL: postgresql+asyncpg://infra:infra@db:5432/infra_metrics
+      REDIS_URL: redis://cache:6379/0
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    profiles: ["seed"]
+    restart: "no"
+
+volumes:
+  pgdata:

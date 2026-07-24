@@ -1,0 +1,27 @@
+# Copiar a terraform.tfvars y ajustar. NO commitear terraform.tfvars.
+
+region       = "us-east-1"
+project_name = "inframetrics"
+environment  = "prod"
+owner        = "platform-team"
+
+# Obligatorio: certificado de ACM validado para tu dominio.
+certificate_arn = "arn:aws:acm:us-east-1:123456789012:certificate/xxxxxxxx"
+
+# Dimensionamiento para 10k RPS. Ver docs/CAPACITY.md para la justificación.
+desired_count = 21
+min_capacity  = 21
+max_capacity  = 63
+task_cpu      = 1024
+task_memory   = 2048
+
+# xlarge elegida por max_connections (3604), no por CPU.
+db_instance_class     = "db.r6g.xlarge"
+db_read_replica_count = 1
+cache_node_type       = "cache.r7g.large"
+
+critical_alert_emails = ["oncall@example.com"]
+warning_alert_emails  = ["platform-team@example.com"]
+
+# En un ambiente descartable, poner en false para permitir terraform destroy.
+deletion_protection = true

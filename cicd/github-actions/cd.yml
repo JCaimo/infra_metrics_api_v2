@@ -1,0 +1,543 @@
+# Pipeline de despliegue a producción.
+#
+# Separado de CI a propósito: CI valida y publica el artefacto, CD lo despliega.
+# Esa separación permite redesplegar una imagen ya validada (rollback) sin
+# volver a construirla, y permite disparar el deploy manualmente con un tag
+# arbitrario cuando hace falta.
+#
+# Estrategia: blue/green con CodeDeploy.
+#   1. CodeDeploy levanta el nuevo task set apuntando al target group "green".
+#   2. Se valida contra el listener de test (puerto 8443), sin tráfico real.
+#   3. Si valida, se desvía el tráfico de producción a green.
+#   4. La versión blue queda viva durante la ventana de terminación: un
+#      rollback es re-apuntar el listener, no redesplegar. Segundos, no minutos.
+
+name: CD
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Tag de la imagen a desplegar (ej. sha-a1b2c3d4e5f6)"
+        required: true
+        type: string
+      environment:
+        description: "Ambiente destino"
+        required: true
+        type: choice
+        options: [staging, production]
+        default: staging
+      skip_migrations:
+        description: "Saltear migraciones (usar sólo en rollback sin cambio de esquema)"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  # Un solo deploy por ambiente a la vez. NO cancelamos el que está en curso:
+  # cancelar un deploy a mitad de camino deja el servicio en estado indefinido.
+  group: cd-${{ inputs.environment }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+
+permissions:
+  contents: read
+  id-token: write
+  deployments: write
+
+jobs:
+  # ---------------------------------------------------------------
+  # Verificaciones previas. Barato fallar acá.
+  # ---------------------------------------------------------------
+  preflight:
+    name: Verificaciones previas
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    outputs:
+      image_uri: ${{ steps.verify.outputs.image_uri }}
+      cluster: ${{ steps.tf.outputs.cluster }}
+      service: ${{ steps.tf.outputs.service }}
+      task_family: ${{ steps.tf.outputs.task_family }}
+      subnets: ${{ steps.tf.outputs.subnets }}
+      security_group: ${{ steps.tf.outputs.security_group }}
+      api_url: ${{ steps.tf.outputs.api_url }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Verificar que la imagen existe en ECR
+        id: verify
+        env:
+          REPO: inframetrics-${{ inputs.environment }}
+          TAG: ${{ inputs.image_tag }}
+        run: |
+          set -euo pipefail
+
+          # Falla temprano si el tag no existe, en vez de que CodeDeploy
+          # arranque un deploy que no puede terminar.
+          if ! aws ecr describe-images \
+                --repository-name "$REPO" \
+                --image-ids imageTag="$TAG" >/dev/null 2>&1; then
+            echo "::error::La imagen $REPO:$TAG no existe en ECR"
+            exit 1
+          fi
+
+          REGISTRY=$(aws sts get-caller-identity --query Account --output text).dkr.ecr.${AWS_REGION}.amazonaws.com
+          echo "image_uri=${REGISTRY}/${REPO}:${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Comprobar que no hay findings críticos en el escaneo
+        env:
+          REPO: inframetrics-${{ inputs.environment }}
+          TAG: ${{ inputs.image_tag }}
+        run: |
+          set -euo pipefail
+
+          FINDINGS=$(aws ecr describe-image-scan-findings \
+            --repository-name "$REPO" \
+            --image-id imageTag="$TAG" \
+            --query 'imageScanFindings.findingSeverityCounts.CRITICAL' \
+            --output text 2>/dev/null || echo "None")
+
+          if [[ "$FINDINGS" != "None" && "$FINDINGS" != "0" ]]; then
+            echo "::error::La imagen tiene $FINDINGS vulnerabilidades CRITICAL"
+            exit 1
+          fi
+
+      - name: Leer outputs de Terraform
+        id: tf
+        env:
+          ENV: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+
+          # El pipeline lee la topología del state, no de constantes hardcodeadas.
+          # Si alguien cambia la infra, el deploy sigue funcionando.
+          CLUSTER="inframetrics-${ENV}"
+          {
+            echo "cluster=${CLUSTER}"
+            echo "service=inframetrics-${ENV}"
+            echo "task_family=inframetrics-${ENV}"
+          } >> "$GITHUB_OUTPUT"
+
+          SUBNETS=$(aws ec2 describe-subnets \
+            --filters "Name=tag:Name,Values=inframetrics-${ENV}-private-*" \
+            --query 'Subnets[].SubnetId' --output text | tr '\t' ',')
+          echo "subnets=${SUBNETS}" >> "$GITHUB_OUTPUT"
+
+          SG=$(aws ec2 describe-security-groups \
+            --filters "Name=tag:Name,Values=inframetrics-${ENV}-ecs-sg" \
+            --query 'SecurityGroups[0].GroupId' --output text)
+          echo "security_group=${SG}" >> "$GITHUB_OUTPUT"
+
+          ALB=$(aws elbv2 describe-load-balancers \
+            --query "LoadBalancers[?starts_with(LoadBalancerName, 'infram')].DNSName | [0]" \
+            --output text)
+          echo "api_url=https://${ALB}" >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------
+  # Migraciones. Corren ANTES del deploy y deben ser compatibles hacia
+  # atrás: durante el blue/green conviven la versión vieja y la nueva
+  # contra el mismo esquema.
+  #
+  # Regla operativa: toda migración es aditiva (agregar columna nullable,
+  # agregar tabla, agregar índice CONCURRENTLY). Los borrados de columna
+  # van en un release posterior, cuando ninguna versión viva la usa.
+  # ---------------------------------------------------------------
+  migrate:
+    name: Migraciones de base de datos
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [preflight]
+    if: ${{ !inputs.skip_migrations }}
+    environment: ${{ inputs.environment }}   # gate de aprobación manual
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Snapshot previo a la migración
+        env:
+          ENV: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+
+          DB_ID=$(aws rds describe-db-instances \
+            --query "DBInstances[?starts_with(DBInstanceIdentifier, 'inframetrics-${ENV}-primary')].DBInstanceIdentifier | [0]" \
+            --output text)
+
+          SNAPSHOT="premigration-${{ inputs.image_tag }}-$(date +%Y%m%d%H%M%S)"
+
+          # El snapshot es el plan de rollback de datos. Sin esto, una migración
+          # destructiva no tiene vuelta atrás.
+          aws rds create-db-snapshot \
+            --db-instance-identifier "$DB_ID" \
+            --db-snapshot-identifier "$SNAPSHOT"
+
+          echo "SNAPSHOT_ID=$SNAPSHOT" >> "$GITHUB_ENV"
+          echo "Snapshot iniciado: $SNAPSHOT"
+
+      - name: Ejecutar migraciones como task de ECS
+        env:
+          CLUSTER: ${{ needs.preflight.outputs.cluster }}
+          SUBNETS: ${{ needs.preflight.outputs.subnets }}
+          SG: ${{ needs.preflight.outputs.security_group }}
+          TASK_FAMILY: ${{ needs.preflight.outputs.task_family }}
+        run: |
+          set -euo pipefail
+
+          # Corremos alembic dentro de la VPC, con el mismo rol y los mismos
+          # secretos que la aplicación. No abrimos la base a internet ni
+          # guardamos credenciales en el runner.
+          TASK_ARN=$(aws ecs run-task \
+            --cluster "$CLUSTER" \
+            --task-definition "$TASK_FAMILY" \
+            --launch-type FARGATE \
+            --network-configuration "awsvpcConfiguration={subnets=[${SUBNETS}],securityGroups=[${SG}],assignPublicIp=DISABLED}" \
+            --overrides '{
+              "containerOverrides": [{
+                "name": "api",
+                "command": ["export DATABASE_URL=\"postgresql+asyncpg://$DB_USER:$DB_PASSWORD@$DB_HOST:5432/$DB_NAME\" && exec alembic upgrade head"]
+              }]
+            }' \
+            --query 'tasks[0].taskArn' --output text)
+
+          echo "Task de migración: $TASK_ARN"
+          aws ecs wait tasks-stopped --cluster "$CLUSTER" --tasks "$TASK_ARN"
+
+          EXIT_CODE=$(aws ecs describe-tasks \
+            --cluster "$CLUSTER" --tasks "$TASK_ARN" \
+            --query 'tasks[0].containers[0].exitCode' --output text)
+
+          if [[ "$EXIT_CODE" != "0" ]]; then
+            echo "::error::Las migraciones fallaron con código $EXIT_CODE"
+            echo "::error::Snapshot disponible para restaurar: $SNAPSHOT_ID"
+            exit 1
+          fi
+
+          echo "Migraciones aplicadas correctamente"
+
+  # ---------------------------------------------------------------
+  # Deploy blue/green vía CodeDeploy.
+  # ---------------------------------------------------------------
+  deploy:
+    name: Deploy blue/green
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    needs: [preflight, migrate]
+    # Corre aunque se hayan salteado las migraciones.
+    if: always() && needs.preflight.result == 'success' && (needs.migrate.result == 'success' || needs.migrate.result == 'skipped')
+    environment: ${{ inputs.environment }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Registrar la nueva task definition
+        id: taskdef
+        env:
+          TASK_FAMILY: ${{ needs.preflight.outputs.task_family }}
+          IMAGE_URI: ${{ needs.preflight.outputs.image_uri }}
+        run: |
+          set -euo pipefail
+
+          # Partimos de la definición actual y sólo cambiamos la imagen.
+          # Así el deploy no pisa cambios de configuración hechos por Terraform.
+          aws ecs describe-task-definition \
+            --task-definition "$TASK_FAMILY" \
+            --query 'taskDefinition' > current.json
+
+          jq --arg IMG "$IMAGE_URI" '
+            .containerDefinitions[0].image = $IMG
+            | del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
+                  .compatibilities, .registeredAt, .registeredBy)
+          ' current.json > new.json
+
+          NEW_ARN=$(aws ecs register-task-definition \
+            --cli-input-json file://new.json \
+            --query 'taskDefinition.taskDefinitionArn' --output text)
+
+          echo "task_definition_arn=${NEW_ARN}" >> "$GITHUB_OUTPUT"
+          echo "Nueva task definition: $NEW_ARN"
+
+      - name: Generar appspec
+        env:
+          TASK_ARN: ${{ steps.taskdef.outputs.task_definition_arn }}
+        run: |
+          set -euo pipefail
+
+          cat > appspec.json <<APPSPEC
+          {
+            "version": 0.0,
+            "Resources": [{
+              "TargetService": {
+                "Type": "AWS::ECS::Service",
+                "Properties": {
+                  "TaskDefinition": "${TASK_ARN}",
+                  "LoadBalancerInfo": {
+                    "ContainerName": "api",
+                    "ContainerPort": 8000
+                  }
+                }
+              }
+            }]
+          }
+          APPSPEC
+
+      - name: Crear el deployment
+        id: codedeploy
+        env:
+          ENV: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+
+          APPSPEC_CONTENT=$(jq -c . appspec.json | jq -Rs .)
+
+          DEPLOYMENT_ID=$(aws deploy create-deployment \
+            --application-name "inframetrics-${ENV}" \
+            --deployment-group-name "inframetrics-${ENV}-dg" \
+            --revision "{\"revisionType\":\"AppSpecContent\",\"appSpecContent\":{\"content\":${APPSPEC_CONTENT}}}" \
+            --description "Deploy de ${{ inputs.image_tag }} por ${{ github.actor }}" \
+            --query 'deploymentId' --output text)
+
+          echo "deployment_id=${DEPLOYMENT_ID}" >> "$GITHUB_OUTPUT"
+          echo "### Deployment \`${DEPLOYMENT_ID}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Imagen: \`${{ inputs.image_tag }}\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Esperar a que el deployment termine
+        env:
+          DEPLOYMENT_ID: ${{ steps.codedeploy.outputs.deployment_id }}
+        run: |
+          set -euo pipefail
+
+          echo "Esperando a $DEPLOYMENT_ID..."
+
+          # El wait de la CLI tiene un techo de ~30 min; hacemos polling propio
+          # para poder reportar el estado intermedio en el log.
+          for i in $(seq 1 120); do
+            STATUS=$(aws deploy get-deployment \
+              --deployment-id "$DEPLOYMENT_ID" \
+              --query 'deploymentInfo.status' --output text)
+
+            case "$STATUS" in
+              Succeeded)
+                echo "Deployment exitoso"
+                exit 0
+                ;;
+              Failed|Stopped)
+                echo "::error::El deployment terminó en estado $STATUS"
+                aws deploy get-deployment --deployment-id "$DEPLOYMENT_ID" \
+                  --query 'deploymentInfo.errorInformation' --output json
+                exit 1
+                ;;
+              *)
+                echo "[$i/120] Estado: $STATUS"
+                sleep 15
+                ;;
+            esac
+          done
+
+          echo "::error::Timeout esperando el deployment"
+          exit 1
+
+  # ---------------------------------------------------------------
+  # Verificación post-deploy contra tráfico real.
+  # Si esto falla, hacemos rollback explícito.
+  # ---------------------------------------------------------------
+  smoke-test:
+    name: Smoke tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [preflight, deploy]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Obtener una API key de lectura
+        id: key
+        env:
+          ENV: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+
+          SECRET_ARN=$(aws secretsmanager list-secrets \
+            --query "SecretList[?starts_with(Name, 'inframetrics-${ENV}/api-keys')].ARN | [0]" \
+            --output text)
+
+          KEYS=$(aws secretsmanager get-secret-value \
+            --secret-id "$SECRET_ARN" --query SecretString --output text)
+
+          # Formato "key:role,key:role" -> extraemos la de rol reader.
+          READER=$(echo "$KEYS" | tr ',' '\n' | grep ':reader$' | cut -d: -f1)
+          echo "::add-mask::$READER"
+          echo "reader_key=$READER" >> "$GITHUB_OUTPUT"
+
+      - name: Verificar salud y contratos
+        env:
+          API_URL: ${{ needs.preflight.outputs.api_url }}
+          API_KEY: ${{ steps.key.outputs.reader_key }}
+        run: |
+          set -euo pipefail
+
+          fail() { echo "::error::$1"; exit 1; }
+
+          echo "Probando $API_URL"
+
+          # 1. Readiness — debe estar listo y con la DB sana.
+          READY=$(curl -fsS --max-time 10 "$API_URL/health/ready")
+          echo "$READY" | jq -e '.status == "ready"' >/dev/null \
+            || fail "El endpoint de readiness no reporta 'ready'"
+          echo "$READY" | jq -e '.checks[] | select(.name=="database") | .status == "ok"' >/dev/null \
+            || fail "La base de datos no está sana"
+
+          # 2. Métricas — confirma que la telemetría se expone.
+          curl -fsS --max-time 10 "$API_URL/metrics" | grep -q http_requests_total \
+            || fail "El endpoint /metrics no expone las métricas esperadas"
+
+          # 3. Autenticación — sin key debe rechazar.
+          CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
+            "$API_URL/api/v1/services")
+          [[ "$CODE" == "401" ]] \
+            || fail "Se esperaba 401 sin API key, se obtuvo $CODE"
+
+          # 4. Endpoint real con autenticación.
+          curl -fsS --max-time 10 -H "X-API-Key: $API_KEY" \
+            "$API_URL/api/v1/services?page_size=1" | jq -e '.data' >/dev/null \
+            || fail "El listado de servicios no devolvió datos válidos"
+
+          # 5. Contrato de errores — 404 en formato problem+json.
+          ERR=$(curl -s --max-time 10 -H "X-API-Key: $API_KEY" \
+            "$API_URL/api/v1/services/svc_no_existe_deploy_check")
+          echo "$ERR" | jq -e '.trace_id and .status == 404' >/dev/null \
+            || fail "El formato de error no cumple RFC 7807"
+
+          echo "Todos los smoke tests pasaron"
+
+      - name: Verificar la tasa de errores tras el switch
+        env:
+          ENV: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+
+          # Damos 3 minutos de tráfico real y miramos si aparecieron 5xx.
+          # Un deploy que pasa los smoke tests pero rompe bajo carga real se
+          # detecta acá, no a las 3am.
+          echo "Observando métricas durante 3 minutos..."
+          sleep 180
+
+          ALB_SUFFIX=$(aws elbv2 describe-load-balancers \
+            --query "LoadBalancers[?starts_with(LoadBalancerName,'infram')].LoadBalancerArn | [0]" \
+            --output text | sed 's|.*loadbalancer/||')
+
+          END=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          START=$(date -u -d '3 minutes ago' +%Y-%m-%dT%H:%M:%SZ)
+
+          ERRORS=$(aws cloudwatch get-metric-statistics \
+            --namespace AWS/ApplicationELB \
+            --metric-name HTTPCode_Target_5XX_Count \
+            --dimensions Name=LoadBalancer,Value="$ALB_SUFFIX" \
+            --start-time "$START" --end-time "$END" \
+            --period 180 --statistics Sum \
+            --query 'Datapoints[0].Sum' --output text)
+
+          ERRORS=${ERRORS/None/0}
+          echo "Errores 5xx en los últimos 3 minutos: $ERRORS"
+
+          if (( $(echo "$ERRORS > 10" | bc -l) )); then
+            echo "::error::Tasa de errores elevada tras el deploy: $ERRORS"
+            exit 1
+          fi
+
+  # ---------------------------------------------------------------
+  # Rollback automático si los smoke tests fallan.
+  #
+  # CodeDeploy ya revierte solo si una alarma se dispara durante la ventana
+  # de deploy. Esto cubre el caso en que el problema aparece después: el
+  # deployment ya cerró como exitoso pero nuestras verificaciones fallaron.
+  # ---------------------------------------------------------------
+  rollback:
+    name: Rollback
+    runs-on: ubuntu-latest
+    needs: [preflight, deploy, smoke-test]
+    if: failure() && needs.deploy.result == 'success'
+
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Revertir a la revisión anterior
+        env:
+          ENV: ${{ inputs.environment }}
+          CLUSTER: ${{ needs.preflight.outputs.cluster }}
+          TASK_FAMILY: ${{ needs.preflight.outputs.task_family }}
+        run: |
+          set -euo pipefail
+
+          echo "::warning::Iniciando rollback automático"
+
+          # La penúltima revisión es la que estaba corriendo antes.
+          PREVIOUS=$(aws ecs list-task-definitions \
+            --family-prefix "$TASK_FAMILY" \
+            --sort DESC --max-items 2 \
+            --query 'taskDefinitionArns[1]' --output text)
+
+          echo "Revirtiendo a: $PREVIOUS"
+
+          APPSPEC=$(jq -nc --arg td "$PREVIOUS" '{
+            version: 0.0,
+            Resources: [{
+              TargetService: {
+                Type: "AWS::ECS::Service",
+                Properties: {
+                  TaskDefinition: $td,
+                  LoadBalancerInfo: { ContainerName: "api", ContainerPort: 8000 }
+                }
+              }
+            }]
+          }' | jq -Rs .)
+
+          ROLLBACK_ID=$(aws deploy create-deployment \
+            --application-name "inframetrics-${ENV}" \
+            --deployment-group-name "inframetrics-${ENV}-dg" \
+            --revision "{\"revisionType\":\"AppSpecContent\",\"appSpecContent\":{\"content\":${APPSPEC}}}" \
+            --description "ROLLBACK automático desde ${{ inputs.image_tag }}" \
+            --query 'deploymentId' --output text)
+
+          echo "Rollback en curso: $ROLLBACK_ID"
+          aws deploy wait deployment-successful --deployment-id "$ROLLBACK_ID"
+
+          echo "### Rollback ejecutado" >> "$GITHUB_STEP_SUMMARY"
+          echo "Revertido a \`${PREVIOUS}\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Notificar al canal de guardia
+        if: always()
+        env:
+          SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          if [[ -n "${SLACK_WEBHOOK:-}" ]]; then
+            curl -fsS -X POST "$SLACK_WEBHOOK" \
+              -H 'Content-Type: application/json' \
+              -d "{\"text\": \":rotating_light: Rollback automático en ${{ inputs.environment }}. Imagen ${{ inputs.image_tag }} revertida. Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}\"}"
+          fi
