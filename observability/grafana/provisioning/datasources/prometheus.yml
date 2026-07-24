@@ -1,0 +1,19 @@
+# Datasource provisionado como codigo: al arrancar el contenedor ya esta
+# configurado. Nadie tiene que hacer clicks en la UI, y el setup es
+# reproducible.
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    # UID EXPLICITO. Sin esto Grafana genera uno aleatorio (PBFA97CFB...) y los
+    # dashboards versionados en git, que referencian el datasource por uid, no
+    # lo encuentran: todos los paneles muestran "No data".
+    uid: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      httpMethod: POST
+      timeInterval: 5s

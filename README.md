@@ -68,7 +68,24 @@ curl -H "X-API-Key: local-reader-key" \
   http://localhost:8000/api/v1/services | jq
 ```
 
-Documentación interactiva: **http://localhost:8000/docs**
+**Interfaces disponibles:**
+
+| URL | Qué es |
+|---|---|
+| http://localhost:8000/demo | Página de demostración del dominio |
+| http://localhost:8000/docs | Documentación interactiva (OpenAPI) |
+| http://localhost:8000/metrics | Telemetría en formato Prometheus |
+
+**Stack de observabilidad** (perfil opcional):
+
+```bash
+docker compose --profile observability up -d
+```
+
+| URL | Qué es |
+|---|---|
+| http://localhost:3000 | Grafana con el dashboard de SLOs |
+| http://localhost:9090 | Prometheus |
 
 ### Comandos útiles
 

@@ -4,7 +4,10 @@ from __future__ import annotations
 import logging
 from contextlib import asynccontextmanager
 
+from pathlib import Path
+
 from fastapi import Depends, FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -118,6 +121,26 @@ async def metrics():
     return render_metrics()
 
 
+@app.get("/demo", include_in_schema=False)
+async def demo_page():
+    """Pagina de demostracion del dominio.
+
+    Es una sola pagina estatica sin build ni dependencias, servida por la
+    propia API para no agregar un servicio mas al stack. Existe para hacer
+    visible el modelo —sobre todo el campo meta.source y la correlacion
+    deploy/incidente— sin tener que leer JSON crudo.
+
+    NO forma parte del producto: un consumidor real usa la API directamente.
+    """
+    demo_file = Path(__file__).parent / "static" / "demo.html"
+    if not demo_file.exists():
+        return JSONResponse(
+            status_code=404,
+            content={"detail": "La pagina de demo no esta disponible."},
+        )
+    return FileResponse(demo_file, media_type="text/html")
+
+
 @app.get("/", include_in_schema=False)
 async def root(request: Request):
     return {
@@ -125,6 +148,7 @@ async def root(request: Request):
         "version": app.version,
         "environment": settings.environment,
         "docs": "/docs",
+        "demo": "/demo",
         "health": "/health/ready",
         "trace_id": getattr(request.state, "trace_id", None),
     }

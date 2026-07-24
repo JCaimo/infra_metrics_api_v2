@@ -267,6 +267,43 @@ negocio). Confundir las dos cosas es un error común.
 | `db_pool_connections_in_use{engine}` | Gauge | Saturación del pool |
 | `precompute_job_last_success_timestamp` | Gauge | Antigüedad del último precómputo |
 
+### Agregación entre workers
+
+Gunicorn corre varios workers, cada uno un **proceso independiente con su propia
+memoria**. Sin configuración especial, `GET /metrics` devuelve los contadores de
+*un worker al azar*, no del servicio.
+
+En local con 2 workers ya es confuso. En producción, con **21 tasks × 2 workers
+= 42 procesos**, cada scrape vería 1/42 de la actividad real — las métricas
+serían basura, y las alarmas construidas sobre ellas también.
+
+La solución es el modo multiproceso de `prometheus_client`: los workers escriben
+a archivos mmap en un directorio compartido y el endpoint los agrega al momento
+del scrape.
+
+```
+PROMETHEUS_MULTIPROC_DIR=/tmp/prometheus_multiproc
+```
+
+Tres detalles que hacen falta para que funcione bien:
+
+1. **El directorio se limpia en cada arranque** (`docker-entrypoint.sh`), o los
+   contadores empezarían con valores de la ejecución anterior.
+2. **Hook `child_exit` en gunicorn**: con `max_requests=10000` reciclando
+   workers, sin limpiar los archivos de procesos muertos sus contadores
+   seguirían sumando al total para siempre.
+3. **Los gauges declaran `multiprocess_mode`**, y la elección tiene semántica:
+
+   | Métrica | Modo | Por qué |
+   |---|---|---|
+   | `db_pool_connections_in_use` | `livesum` | Cada worker tiene su pool; lo que importa es el **total** contra `max_connections` de RDS |
+   | `precompute_job_last_success_timestamp` | `max` | Interesa la corrida **más reciente**, no la suma |
+
+> Este bug apareció al verificar el cache: los tiempos mostraban hits claros
+> (2,3 ms contra 37,7 ms del miss) pero `cache_operations_total` no se movía.
+> La latencia no mentía; los contadores sí, porque `/metrics` lo atendía un
+> worker distinto al que había servido los datos.
+
 Los buckets del histograma están elegidos alrededor del SLO, no por defecto:
 
 ```python
@@ -279,6 +316,70 @@ la arquitectura: **si el hit rate no es ~90%, el cálculo de `CAPACITY.md` no
 se sostiene.**
 
 ---
+
+## 6b. Grafana en desarrollo local
+
+El stack incluye **Prometheus y Grafana** en un perfil separado de Docker
+Compose:
+
+```bash
+cd api && docker compose --profile observability up -d
+# Grafana:    http://localhost:3000
+# Prometheus: http://localhost:9090
+```
+
+### Por qué existe, y qué NO reemplaza
+
+**En AWS, CloudWatch sigue siendo necesario.** No es una preferencia: es una
+restricción.
+
+- Las métricas de infraestructura —`TargetResponseTime` del ALB,
+  `DatabaseConnections` de RDS, `RunningTaskCount` de ECS— **solo existen en
+  CloudWatch**. No hay forma de que Prometheus las obtenga.
+- **Las alarmas que disparan el rollback automático de CodeDeploy son alarmas
+  de CloudWatch.** Es el único mecanismo que ECS y CodeDeploy entienden.
+- Los logs de las tasks van a CloudWatch Logs vía el driver `awslogs`.
+
+**La arquitectura correcta en AWS es CloudWatch como fuente de datos y Grafana
+como capa de visualización**, que es lo que hacen los equipos que trabajan con
+Grafana sobre AWS:
+
+```
+Métricas de AWS (ALB, RDS, ECS) ──> CloudWatch ──┐
+                                                  ├──> Grafana
+/metrics de la app (Prometheus)  ────────────────┘
+```
+
+Grafana Cloud o Amazon Managed Grafana leen CloudWatch como datasource, y
+además pueden scrapear el `/metrics` que la aplicación ya expone.
+
+### Qué aporta el stack local
+
+1. **Validar la instrumentación antes de desplegar.** Si una métrica no aparece
+   en el dashboard local, tampoco va a aparecer en producción.
+2. **Desarrollar dashboards sin depender de AWS**, y versionarlos como código.
+3. **Reglas de grabación que definen los SLIs una sola vez**
+   (`observability/prometheus/rules/slo.yml`). El dashboard, las alertas y
+   cualquier reporte usan exactamente la misma fórmula — no hay riesgo de que
+   un panel calcule la disponibilidad distinto que una alarma.
+
+### El dashboard
+
+`observability/grafana/dashboards/slo-dashboard.json`, provisionado
+automáticamente. Trece paneles en cinco filas, ordenadas por lo que se mira
+primero durante un incidente:
+
+| Fila | Contenido |
+|---|---|
+| **SLIs** | Disponibilidad, latencia p99, burn rate, error budget restante |
+| **Tráfico y latencia** | RPS por status code, percentiles con la línea del SLO |
+| **Cache** | Hit rate contra el objetivo de 90%, hits vs misses, fuente de los cálculos |
+| **Por endpoint** | Requests y latencia p95 desagregados |
+| **Recursos** | Conexiones a la base, antigüedad del último precómputo |
+
+Cada panel lleva una descripción que explica **por qué está ahí**, visible al
+pasar el mouse. El panel de hit rate del cache dice explícitamente que es el
+número del que depende todo el cálculo de capacidad.
 
 ## 7. Distributed tracing
 

@@ -1,0 +1,16 @@
+# Los dashboards se cargan desde archivos JSON versionados en git.
+# Editarlos en la UI y no exportarlos significa perder los cambios al
+# recrear el contenedor: por eso allowUiUpdates queda en false.
+apiVersion: 1
+
+providers:
+  - name: infra-metrics
+    orgId: 1
+    folder: ""
+    type: file
+    disableDeletion: false
+    allowUiUpdates: false
+    updateIntervalSeconds: 10
+    options:
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: false

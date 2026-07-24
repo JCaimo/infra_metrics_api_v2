@@ -1,0 +1,57 @@
+# Reglas que materializan los SLIs de docs/OBSERVABILITY.md.
+#
+# Definir los SLIs como reglas —y no como expresiones sueltas en cada panel—
+# garantiza que el dashboard, las alertas y cualquier reporte usen exactamente
+# la misma formula.
+
+groups:
+  - name: sli
+    interval: 15s
+    rules:
+      # SLI 1 — Disponibilidad: proporcion de requests que NO fallan por
+      # nuestra culpa. Los 4xx no cuentan: un cliente que manda un rango
+      # invalido y recibe 400 esta recibiendo el servicio correctamente.
+      - record: sli:availability:ratio_rate5m
+        expr: |
+          1 - (
+            sum(rate(http_requests_total{status_code=~"5.."}[5m]))
+            /
+            clamp_min(sum(rate(http_requests_total[5m])), 0.001)
+          )
+
+      # SLI 2 — Latencia
+      - record: sli:latency:p99_5m
+        expr: histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket[5m])) by (le))
+
+      - record: sli:latency:p95_5m
+        expr: histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket[5m])) by (le))
+
+      - record: sli:latency:p50_5m
+        expr: histogram_quantile(0.50, sum(rate(http_request_duration_seconds_bucket[5m])) by (le))
+
+      # Burn rate: velocidad de consumo del error budget respecto de la
+      # sostenible. Un burn de 1 consume exactamente el budget en 30 dias.
+      # Ver la tabla de umbrales en docs/OBSERVABILITY.md.
+      - record: slo:error_budget:burn_rate_1h
+        expr: |
+          (
+            sum(rate(http_requests_total{status_code=~"5.."}[1h]))
+            /
+            clamp_min(sum(rate(http_requests_total[1h])), 0.001)
+          ) / 0.001
+
+      - record: slo:error_budget:burn_rate_6h
+        expr: |
+          (
+            sum(rate(http_requests_total{status_code=~"5.."}[6h]))
+            /
+            clamp_min(sum(rate(http_requests_total[6h])), 0.001)
+          ) / 0.001
+
+      # Hit rate del cache. Es el supuesto del que depende todo el calculo
+      # de capacidad: si no es ~90%, la base recibe 10x la carga prevista.
+      - record: cache:hit_ratio:rate5m
+        expr: |
+          sum(rate(cache_operations_total{result="hit"}[5m]))
+          /
+          clamp_min(sum(rate(cache_operations_total[5m])), 0.001)

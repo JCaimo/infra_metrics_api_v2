@@ -1,0 +1,583 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Infra Metrics API</title>
+<style>
+  :root {
+    --bg:#0a0c10; --panel:#12151c; --panel-2:#181c25; --line:#232936;
+    --fg:#e8ecf4; --fg-dim:#9aa4b8; --fg-faint:#6b7488;
+    --blue:#4d9fff; --green:#3fd07a; --amber:#f0b429; --red:#ff5c5c; --violet:#a78bfa;
+    --mono:ui-monospace,"SF Mono",Menlo,monospace;
+    --r:12px;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html{-webkit-font-smoothing:antialiased}
+  body{
+    background:var(--bg);color:var(--fg);
+    font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;
+    padding:0 0 60px;
+  }
+  .wrap{max-width:1320px;margin:0 auto;padding:0 24px}
+
+  /* ─── Topbar ─── */
+  .top{
+    border-bottom:1px solid var(--line);background:rgba(10,12,16,.85);
+    backdrop-filter:blur(12px);position:sticky;top:0;z-index:20;margin-bottom:26px;
+  }
+  .top-in{
+    max-width:1320px;margin:0 auto;padding:14px 24px;
+    display:flex;align-items:center;gap:18px;flex-wrap:wrap;
+  }
+  .brand{display:flex;align-items:center;gap:10px;margin-right:auto}
+  .dot{width:9px;height:9px;border-radius:50%;background:var(--green);
+       box-shadow:0 0 0 3px rgba(63,208,122,.16)}
+  .dot.off{background:var(--red);box-shadow:0 0 0 3px rgba(255,92,92,.16)}
+  .brand h1{font-size:15px;font-weight:640;letter-spacing:-.01em}
+  .brand .tag{font-size:11px;color:var(--fg-faint);font-family:var(--mono)}
+
+  .ctl{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .ctl-group{display:flex;align-items:center;gap:7px;
+             background:var(--panel);border:1px solid var(--line);
+             border-radius:9px;padding:5px 6px 5px 11px}
+  .ctl-group span{font-size:11px;color:var(--fg-faint);text-transform:uppercase;
+                  letter-spacing:.06em;font-weight:640}
+  select,input{
+    background:transparent;color:var(--fg);border:0;font:inherit;font-size:13.5px;
+    padding:3px 5px;border-radius:5px;
+  }
+  select:focus,input:focus{outline:1px solid var(--blue)}
+  select option{background:var(--panel-2)}
+  input[type=date]{font-family:var(--mono);font-size:12.5px;color-scheme:dark}
+  .presets{display:flex;gap:0;background:var(--panel);border:1px solid var(--line);
+           border-radius:9px;overflow:hidden}
+  .presets button{
+    background:transparent;border:0;color:var(--fg-dim);font:inherit;font-size:12.5px;
+    padding:8px 13px;cursor:pointer;border-right:1px solid var(--line);
+  }
+  .presets button:last-child{border-right:0}
+  .presets button:hover{background:var(--panel-2);color:var(--fg)}
+  .presets button.on{background:var(--blue);color:#06111f;font-weight:640}
+
+  /* ─── Grid ─── */
+  .row{display:grid;gap:16px;margin-bottom:16px}
+  .r-kpi{grid-template-columns:repeat(4,1fr)}
+  .r-main{grid-template-columns:minmax(0,2fr) minmax(0,1fr)}
+  .r-low{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+  @media(max-width:1080px){
+    .r-kpi{grid-template-columns:repeat(2,1fr)}
+    .r-main,.r-low{grid-template-columns:1fr}
+  }
+  @media(max-width:560px){.r-kpi{grid-template-columns:1fr}}
+
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);
+        padding:18px 20px;position:relative;overflow:hidden}
+  .card-h{display:flex;align-items:baseline;justify-content:space-between;
+          gap:12px;margin-bottom:15px}
+  .card-h h2{font-size:11.5px;color:var(--fg-dim);text-transform:uppercase;
+             letter-spacing:.075em;font-weight:680}
+  .card-h .aside{font-size:11.5px;color:var(--fg-faint);font-family:var(--mono)}
+
+  /* ─── KPI ─── */
+  .kpi{position:relative}
+  .kpi::before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;
+               background:var(--c,var(--blue))}
+  .kpi .val{font-size:36px;font-weight:660;letter-spacing:-.03em;
+            font-variant-numeric:tabular-nums;line-height:1.05;color:var(--c,var(--fg))}
+  .kpi .val small{font-size:16px;color:var(--fg-dim);font-weight:500;margin-left:2px}
+  .kpi .note{font-size:12px;color:var(--fg-faint);margin-top:7px}
+  .kpi .track{height:4px;background:var(--panel-2);border-radius:2px;
+              margin-top:11px;overflow:hidden}
+  .kpi .fill{height:100%;background:var(--c,var(--blue));border-radius:2px;
+             transition:width .45s cubic-bezier(.4,0,.2,1)}
+
+  .tag-pill{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;
+            border-radius:6px;font-size:11px;font-weight:660;letter-spacing:.02em;
+            text-transform:uppercase}
+  .t-green{background:rgba(63,208,122,.13);color:var(--green)}
+  .t-amber{background:rgba(240,180,41,.13);color:var(--amber)}
+  .t-red{background:rgba(255,92,92,.13);color:var(--red)}
+  .t-blue{background:rgba(77,159,255,.13);color:var(--blue)}
+  .t-violet{background:rgba(167,139,250,.13);color:var(--violet)}
+  .t-gray{background:rgba(154,164,184,.1);color:var(--fg-dim)}
+
+  /* ─── Chart ─── */
+  .chart{position:relative;height:190px;margin:4px 0 0}
+  .chart svg{width:100%;height:100%;overflow:visible}
+  .gl{stroke:var(--line);stroke-width:1;stroke-dasharray:3 4}
+  .gl-slo{stroke:var(--amber);stroke-width:1.5;stroke-dasharray:5 4;opacity:.75}
+  .gt{fill:var(--fg-faint);font-size:9.5px;font-family:var(--mono)}
+  .bar{cursor:pointer;transition:opacity .12s}
+  .bar:hover{opacity:.72}
+  .dep-tick{fill:var(--violet);opacity:.9}
+
+  .tip{
+    position:fixed;background:#0d1017;border:1px solid var(--line);
+    border-radius:9px;padding:10px 13px;font-size:12.5px;pointer-events:none;
+    opacity:0;transition:opacity .12s;z-index:100;min-width:172px;
+    box-shadow:0 10px 34px rgba(0,0,0,.6)
+  }
+  .tip.on{opacity:1}
+  .tip .d{font-family:var(--mono);font-size:11px;color:var(--fg-faint);
+          margin-bottom:6px;padding-bottom:6px;border-bottom:1px solid var(--line)}
+  .tip .r{display:flex;justify-content:space-between;gap:16px;padding:2px 0}
+  .tip .r span:first-child{color:var(--fg-dim)}
+  .tip .r span:last-child{font-family:var(--mono);font-weight:600}
+
+  .lgnd{display:flex;gap:15px;flex-wrap:wrap;margin-top:13px;
+        padding-top:12px;border-top:1px solid var(--line)}
+  .lg{display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--fg-dim)}
+  .sw{width:10px;height:10px;border-radius:2px;flex:none}
+
+  /* ─── Meta ─── */
+  .meta-hero{background:var(--panel-2);border:1px solid var(--line);
+             border-radius:10px;padding:15px;margin-bottom:13px}
+  .meta-hero .lbl{font-size:10.5px;color:var(--fg-faint);text-transform:uppercase;
+                  letter-spacing:.07em;font-weight:660;margin-bottom:9px}
+  .meta-hero .why{font-size:12.5px;color:var(--fg-dim);line-height:1.5;margin-top:10px}
+  .kv{display:flex;justify-content:space-between;gap:12px;
+      padding:8px 0;font-size:13px;border-top:1px solid var(--line)}
+  .kv:first-of-type{border-top:0}
+  .kv .k{color:var(--fg-dim)}
+  .kv .v{font-family:var(--mono);font-size:12px}
+
+  /* ─── Timeline ─── */
+  .tl{max-height:400px;overflow-y:auto;margin:-4px -4px 0;padding:4px}
+  .tl::-webkit-scrollbar{width:7px}
+  .tl::-webkit-scrollbar-thumb{background:var(--line);border-radius:4px}
+  .ev{display:grid;grid-template-columns:14px 1fr;gap:12px;
+      padding:11px 0;border-bottom:1px solid var(--line);position:relative}
+  .ev:last-child{border-bottom:0}
+  .ev-rail{display:flex;flex-direction:column;align-items:center;padding-top:5px}
+  .ev-dot{width:9px;height:9px;border-radius:50%;flex:none;z-index:1}
+  .ev-line{width:1px;flex:1;background:var(--line);margin-top:4px}
+  .ev-when{font-family:var(--mono);font-size:10.5px;color:var(--fg-faint);
+           margin-bottom:4px;letter-spacing:.01em}
+  .ev-what{font-size:13.5px;margin-bottom:6px;line-height:1.4}
+  .ev-tags{display:flex;gap:6px;flex-wrap:wrap}
+  .corr{margin-top:8px;padding:8px 11px;background:rgba(240,180,41,.07);
+        border-left:2px solid var(--amber);border-radius:0 6px 6px 0;
+        font-size:12px;color:var(--fg-dim);line-height:1.5}
+  .corr code{font-family:var(--mono);font-size:11px;color:var(--amber)}
+  .corr .caveat{color:var(--fg-faint);font-size:11px;display:block;margin-top:3px}
+
+  /* ─── Raw ─── */
+  .raw-h{display:flex;gap:6px;margin-bottom:11px}
+  .raw-h button{background:var(--panel-2);border:1px solid var(--line);color:var(--fg-dim);
+                font:inherit;font-size:11.5px;padding:5px 11px;border-radius:6px;cursor:pointer}
+  .raw-h button.on{background:var(--blue);border-color:var(--blue);color:#06111f;font-weight:640}
+  pre{background:#0b0e14;border:1px solid var(--line);border-radius:9px;padding:14px;
+      overflow:auto;font-family:var(--mono);font-size:11px;line-height:1.6;
+      max-height:340px;color:#aeb9d0}
+  .jk{color:var(--blue)}.js{color:var(--green)}.jn{color:var(--amber)}.jb{color:var(--violet)}
+
+  .banner{padding:13px 16px;border-radius:9px;font-size:13.5px;margin-bottom:16px}
+  .b-err{background:rgba(255,92,92,.09);border:1px solid rgba(255,92,92,.28);color:#ffb3b3}
+  .b-info{background:rgba(77,159,255,.08);border:1px solid rgba(77,159,255,.24);color:#a8cdff}
+  .none{color:var(--fg-faint);font-size:13px;text-align:center;padding:36px 0}
+  .busy{opacity:.42;transition:opacity .15s}
+  .foot{color:var(--fg-faint);font-size:12px;margin-top:26px;padding-top:16px;
+        border-top:1px solid var(--line);display:flex;gap:18px;flex-wrap:wrap}
+  .foot a{color:var(--blue);text-decoration:none}
+  .foot a:hover{text-decoration:underline}
+  .sk{background:linear-gradient(90deg,var(--panel-2) 25%,var(--line) 50%,var(--panel-2) 75%);
+      background-size:200% 100%;animation:sk 1.3s infinite;border-radius:5px;color:transparent}
+  @keyframes sk{0%{background-position:200% 0}100%{background-position:-200% 0}}
+</style>
+</head>
+<body>
+
+<div class="top">
+  <div class="top-in">
+    <div class="brand">
+      <div class="dot" id="health"></div>
+      <div>
+        <h1>Infra Metrics API</h1>
+        <div class="tag" id="ver">—</div>
+      </div>
+    </div>
+    <div class="ctl">
+      <div class="ctl-group">
+        <span>servicio</span>
+        <select id="svc"><option>…</option></select>
+      </div>
+      <div class="ctl-group">
+        <span>desde</span><input id="from" type="date">
+        <span>hasta</span><input id="to" type="date">
+      </div>
+      <div class="presets" id="presets">
+        <button data-d="7">7d</button>
+        <button data-d="30" class="on">30d</button>
+        <button data-d="90">90d</button>
+        <button data-d="closed">Mes cerrado</button>
+      </div>
+      <div class="ctl-group">
+        <span>key</span>
+        <input id="key" value="local-reader-key" size="16" spellcheck="false">
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="wrap">
+  <div id="msg"></div>
+  <div class="row r-kpi" id="kpi"></div>
+
+  <div class="row r-main">
+    <div class="card">
+      <div class="card-h">
+        <h2>Disponibilidad por día</h2>
+        <div class="aside" id="chart-note"></div>
+      </div>
+      <div class="chart" id="chart"></div>
+      <div class="lgnd">
+        <span class="lg"><i class="sw" style="background:var(--green)"></i>≥ SLO</span>
+        <span class="lg"><i class="sw" style="background:var(--amber)"></i>bajo SLO</span>
+        <span class="lg"><i class="sw" style="background:var(--red)"></i>&lt; 99%</span>
+        <span class="lg"><i class="sw" style="background:repeating-linear-gradient(45deg,var(--blue),var(--blue) 3px,transparent 3px,transparent 6px)"></i>parcial (hoy)</span>
+        <span class="lg"><i class="sw" style="background:var(--violet);border-radius:50%"></i>deploys</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-h"><h2>Metadata de la respuesta</h2></div>
+      <div id="meta"></div>
+    </div>
+  </div>
+
+  <div class="row r-low">
+    <div class="card">
+      <div class="card-h">
+        <h2>Timeline</h2>
+        <div class="aside" id="tl-note"></div>
+      </div>
+      <div class="tl" id="tl"><div class="none">—</div></div>
+    </div>
+    <div class="card">
+      <div class="card-h">
+        <h2>Respuesta de la API</h2>
+        <div class="raw-h">
+          <button data-raw="av" class="on">availability</button>
+          <button data-raw="tl">timeline</button>
+        </div>
+      </div>
+      <pre id="raw">—</pre>
+    </div>
+  </div>
+
+  <div class="foot">
+    <span>Página de demostración del dominio · no forma parte del producto</span>
+    <a href="/docs">OpenAPI</a>
+    <a href="/metrics">Métricas</a>
+    <a href="http://localhost:3000" target="_blank">Grafana</a>
+  </div>
+</div>
+
+<div class="tip" id="tip"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const $$ = s => [...document.querySelectorAll(s)];
+let LAST = { av: null, tl: null };
+
+const api = (path, key) => fetch(path, { headers: { "X-API-Key": key } })
+  .then(async r => {
+    const b = await r.json().catch(() => ({}));
+    if (!r.ok) throw Object.assign(new Error(b.detail || `HTTP ${r.status}`), { body: b });
+    return b;
+  });
+
+const iso = d => d.toISOString().slice(0, 10);
+const dt = s => new Date(s).toLocaleString("es-AR",
+  { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
+const dur = s => s < 60 ? `${s}s` : s < 3600 ? `${Math.round(s/60)}m`
+  : s < 86400 ? `${(s/3600).toFixed(1)}h` : `${(s/86400).toFixed(1)}d`;
+
+const tag = (t, c) => `<span class="tag-pill t-${c}">${t}</span>`;
+const sloColor = s => s === "meeting" ? "green" : s === "at_risk" ? "amber" : "red";
+
+// ─── Health ───
+async function health() {
+  try {
+    const r = await fetch("/health/ready").then(r => r.json());
+    $("#health").className = "dot" + (r.status === "ready" ? "" : " off");
+    const db = r.checks.find(c => c.name === "database");
+    const ca = r.checks.find(c => c.name === "cache");
+    $("#ver").textContent =
+      `db ${db?.latency_ms ?? "?"}ms · cache ${ca?.status ?? "?"}`;
+  } catch { $("#health").className = "dot off"; }
+}
+
+// ─── Catálogo ───
+async function catalog() {
+  try {
+    const r = await api("/api/v1/services?page_size=100", $("#key").value.trim());
+    $("#svc").innerHTML = r.data.map(s =>
+      `<option value="${s.id}">${s.name} · ${s.team} · ${s.tier}</option>`).join("");
+    $("#msg").innerHTML = "";
+    return true;
+  } catch (e) {
+    $("#msg").innerHTML = `<div class="banner b-err">No se pudo cargar el catálogo: ${e.message}</div>`;
+    return false;
+  }
+}
+
+// ─── Consulta ───
+async function load() {
+  const key = $("#key").value.trim(), svc = $("#svc").value;
+  const from = $("#from").value, to = $("#to").value;
+  if (!svc) return;
+
+  $$(".row").forEach(r => r.classList.add("busy"));
+  $("#msg").innerHTML = "";
+  const qs = new URLSearchParams({ from, to, granularity: "day" });
+
+  try {
+    const [av, tl] = await Promise.all([
+      api(`/api/v1/services/${svc}/availability?${qs}`, key),
+      api(`/api/v1/services/${svc}/timeline?${qs}`, key),
+    ]);
+    LAST = { av, tl };
+    kpis(av); chart(av); meta(av); timeline(tl); showRaw();
+  } catch (e) {
+    $("#msg").innerHTML = `<div class="banner b-err">
+      <strong>${e.body?.title || "Error"}</strong> — ${e.message}
+      ${e.body?.trace_id ? `<br><small style="font-family:var(--mono);opacity:.7">trace_id: ${e.body.trace_id}</small>` : ""}
+    </div>`;
+  } finally {
+    $$(".row").forEach(r => r.classList.remove("busy"));
+  }
+}
+
+// ─── KPIs ───
+function kpis(r) {
+  const d = r.data;
+  const upC = d.uptime_percentage >= d.slo_target ? "var(--green)"
+    : d.uptime_percentage >= 99 ? "var(--amber)" : "var(--red)";
+  const bC = d.error_budget_remaining_pct > 50 ? "var(--green)"
+    : d.error_budget_remaining_pct > 25 ? "var(--amber)" : "var(--red)";
+  const deploys = d.windows.reduce((a, w) => a + (w.deployment_count || 0), 0);
+
+  $("#kpi").innerHTML = `
+    <div class="card kpi" style="--c:${upC}">
+      <div class="card-h"><h2>Uptime</h2><div class="aside">SLO ${d.slo_target}%</div></div>
+      <div class="val">${d.uptime_percentage.toFixed(3)}<small>%</small></div>
+      <div class="note">${dur(d.total_downtime_seconds)} sin servicio en el período</div>
+    </div>
+
+    <div class="card kpi" style="--c:var(--${sloColor(d.slo_status) === 'green' ? 'green' : sloColor(d.slo_status) === 'amber' ? 'amber' : 'red'})">
+      <div class="card-h"><h2>Estado del SLO</h2></div>
+      <div style="margin:10px 0 4px">${tag(d.slo_status, sloColor(d.slo_status))}</div>
+      <div class="note">${
+        d.slo_status === "meeting" ? "dentro del objetivo"
+        : d.slo_status === "at_risk" ? "budget casi agotado"
+        : "objetivo incumplido"}</div>
+    </div>
+
+    <div class="card kpi" style="--c:${bC}">
+      <div class="card-h"><h2>Error budget</h2><div class="aside">restante</div></div>
+      <div class="val">${d.error_budget_remaining_pct.toFixed(1)}<small>%</small></div>
+      <div class="track"><div class="fill" style="width:${Math.max(0, Math.min(100, d.error_budget_remaining_pct))}%"></div></div>
+    </div>
+
+    <div class="card kpi" style="--c:var(--violet)">
+      <div class="card-h"><h2>Actividad</h2></div>
+      <div class="val">${d.incident_count}<small> inc</small></div>
+      <div class="note">${deploys} deploy${deploys === 1 ? "" : "s"} · solo SEV1/SEV2 descuentan</div>
+    </div>`;
+}
+
+// ─── Gráfico SVG ───
+function chart(r) {
+  const w = r.data.windows, slo = r.data.slo_target;
+  if (!w.length) { $("#chart").innerHTML = '<div class="none">Sin datos</div>'; return; }
+
+  const W = 1000, H = 190, PL = 40, PR = 8, PT = 12, PB = 26;
+  const iw = W - PL - PR, ih = H - PT - PB;
+  const lo = Math.min(98, Math.floor(Math.min(...w.map(p => p.uptime_percentage))));
+  const y = v => PT + ih - ((v - lo) / (100 - lo)) * ih;
+  const bw = Math.max(2, (iw / w.length) - 2);
+
+  const grid = [100, slo, lo + (100 - lo) / 2, lo].map(v => `
+    <line class="${Math.abs(v - slo) < .001 ? 'gl-slo' : 'gl'}"
+          x1="${PL}" x2="${W - PR}" y1="${y(v).toFixed(1)}" y2="${y(v).toFixed(1)}"/>
+    <text class="gt" x="${PL - 6}" y="${(y(v) + 3).toFixed(1)}" text-anchor="end">${v.toFixed(v % 1 ? 2 : 0)}%</text>
+  `).join("");
+
+  const bars = w.map((p, i) => {
+    const x = PL + (i * iw / w.length), yy = y(p.uptime_percentage);
+    const h = Math.max(1.5, PT + ih - yy);
+    const c = p.is_partial ? "url(#hatch)"
+      : p.uptime_percentage >= slo ? "var(--green)"
+      : p.uptime_percentage >= 99 ? "var(--amber)" : "var(--red)";
+    const dep = p.deployment_count > 0
+      ? `<circle class="dep-tick" cx="${(x + bw/2).toFixed(1)}" cy="${(PT + ih + 8).toFixed(1)}" r="2.5"/>` : "";
+    return `<rect class="bar" x="${x.toFixed(1)}" y="${yy.toFixed(1)}"
+              width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="1.5" fill="${c}"
+              data-i="${i}"/>${dep}`;
+  }).join("");
+
+  const step = Math.ceil(w.length / 7);
+  const xlab = w.map((p, i) => i % step === 0
+    ? `<text class="gt" x="${(PL + i * iw / w.length + bw/2).toFixed(1)}" y="${H - 6}"
+             text-anchor="middle">${String(p.period_start).slice(5)}</text>` : "").join("");
+
+  $("#chart").innerHTML = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+    <defs><pattern id="hatch" width="6" height="6" patternTransform="rotate(45)" patternUnits="userSpaceOnUse">
+      <rect width="6" height="6" fill="var(--panel-2)"/>
+      <line x1="0" y="0" x2="0" y2="6" stroke="var(--blue)" stroke-width="3"/>
+    </pattern></defs>
+    ${grid}${bars}${xlab}
+  </svg>`;
+
+  $("#chart-note").textContent =
+    `${w.length} días · granularidad ${r.data.granularity}`;
+
+  // Tooltip
+  const tip = $("#tip");
+  $$("#chart .bar").forEach(b => {
+    b.onmousemove = e => {
+      const p = w[+b.dataset.i];
+      tip.innerHTML = `
+        <div class="d">${p.period_start}${p.is_partial ? " · en curso" : ""}</div>
+        <div class="r"><span>uptime</span><span>${p.uptime_percentage.toFixed(3)}%</span></div>
+        <div class="r"><span>downtime</span><span>${dur(p.downtime_seconds)}</span></div>
+        <div class="r"><span>incidentes</span><span>${p.incident_count}</span></div>
+        <div class="r"><span>deploys</span><span>${p.deployment_count || 0}</span></div>`;
+      tip.classList.add("on");
+      tip.style.left = Math.min(e.clientX + 14, innerWidth - 200) + "px";
+      tip.style.top = (e.clientY - 10) + "px";
+    };
+    b.onmouseleave = () => tip.classList.remove("on");
+  });
+}
+
+// ─── Metadata: la decisión de diseño más distintiva ───
+function meta(r) {
+  const m = r.meta;
+  const srcC = m.source === "precomputed" ? "green" : m.source === "mixed" ? "blue" : "amber";
+  const why = {
+    precomputed: "Todo el rango son ventanas cerradas. Se leyeron de la tabla que llena el job nocturno — no se recalculó nada. Cache de 24 h.",
+    mixed: "Mezcla de ventanas cerradas (precomputadas) y del día en curso (calculado al vuelo desde los incidentes). Cache de 30 s.",
+    realtime: "Calculado al vuelo desde los incidentes: el rango no tiene ventanas precomputadas. Cache de 30 s.",
+  }[m.source];
+
+  $("#meta").innerHTML = `
+    <div class="meta-hero">
+      <div class="lbl">meta.source</div>
+      ${tag(m.source, srcC)}
+      <div class="why">${why}</div>
+    </div>
+
+    <div class="kv"><span class="k">is_partial</span><span>${
+      m.is_partial ? tag("sí · puede cambiar", "amber") : tag("no · dato cerrado", "green")}</span></div>
+    <div class="kv"><span class="k">computed_at</span><span class="v">${dt(m.computed_at)}</span></div>
+    <div class="kv"><span class="k">granularidad</span><span class="v">${r.data.granularity}${
+      m.granularity_adjusted ? ` <span style="color:var(--amber)">← ${m.requested_granularity}</span>` : ""}</span></div>
+    <div class="kv"><span class="k">rango</span><span class="v">${
+      String(r.data.from).slice(0,10)} → ${String(r.data.to).slice(0,10)}</span></div>
+
+    ${m.is_partial ? `<div class="banner b-info" style="margin:14px 0 0;font-size:12.5px">
+      El período incluye el día de hoy. Un consumidor que guarde este número
+      como definitivo estaría guardando un dato incompleto.</div>` : ""}`;
+}
+
+// ─── Timeline ───
+function timeline(r) {
+  const ev = r.data.events;
+  $("#tl-note").textContent = `${ev.length} evento${ev.length === 1 ? "" : "s"}`;
+  if (!ev.length) { $("#tl").innerHTML = '<div class="none">Sin eventos en el período</div>'; return; }
+
+  const K = {
+    deployment:         ["deploy", "violet", "var(--violet)"],
+    incident_started:   ["incidente", "red", "var(--red)"],
+    incident_mitigated: ["mitigado", "amber", "var(--amber)"],
+    incident_resolved:  ["resuelto", "green", "var(--green)"],
+  };
+
+  $("#tl").innerHTML = ev.slice().reverse().map((e, i, arr) => {
+    const [lbl, c, dot] = K[e.type] || ["evento", "gray", "var(--fg-dim)"];
+    const a = e.attributes || {};
+    const extra = [
+      a.severity ? tag(a.severity, "red") : "",
+      a.status && e.type === "deployment" ? tag(a.status, a.status === "success" ? "green" : "red") : "",
+      a.version ? `<span class="tag-pill t-gray">${a.version}</span>` : "",
+      a.duration_seconds ? `<span class="tag-pill t-gray">${dur(a.duration_seconds)}</span>` : "",
+    ].filter(Boolean).join("");
+
+    return `<div class="ev">
+      <div class="ev-rail">
+        <div class="ev-dot" style="background:${dot}"></div>
+        ${i < arr.length - 1 ? '<div class="ev-line"></div>' : ""}
+      </div>
+      <div>
+        <div class="ev-when">${dt(e.timestamp)}</div>
+        <div class="ev-what">${e.summary}</div>
+        <div class="ev-tags">${tag(lbl, c)}${extra}</div>
+        ${e.correlated_with ? `<div class="corr">
+          Correlacionado con el deploy <code>${e.correlated_with}</code>
+          <span class="caveat">Arrancó dentro de los ${r.data.correlation_window_minutes} min
+          posteriores. Es una hipótesis para acelerar el diagnóstico, no una causalidad probada.</span>
+        </div>` : ""}
+      </div>
+    </div>`;
+  }).join("");
+}
+
+// ─── JSON coloreado ───
+function showRaw() {
+  const which = $(".raw-h button.on").dataset.raw;
+  const data = LAST[which];
+  if (!data) { $("#raw").textContent = "—"; return; }
+  $("#raw").innerHTML = JSON.stringify(data, null, 2)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;")
+    .replace(/"([^"]+)":/g, '<span class="jk">"$1"</span>:')
+    .replace(/: "([^"]*)"/g, ': <span class="js">"$1"</span>')
+    .replace(/: (-?\d+\.?\d*)/g, ': <span class="jn">$1</span>')
+    .replace(/: (true|false|null)/g, ': <span class="jb">$1</span>');
+}
+
+// ─── Presets de fecha ───
+function preset(kind) {
+  const now = new Date();
+  if (kind === "closed") {
+    // Mes calendario anterior: garantiza source=precomputed
+    const last = new Date(now.getFullYear(), now.getMonth(), 0);
+    $("#from").value = iso(new Date(last.getFullYear(), last.getMonth(), 1));
+    $("#to").value = iso(last);
+  } else {
+    const d = new Date(now); d.setDate(now.getDate() - (+kind));
+    $("#from").value = iso(d);
+    $("#to").value = iso(now);
+  }
+}
+
+// ─── Init ───
+(async function () {
+  preset("30");
+  health();
+  setInterval(health, 15000);
+  if (await catalog()) load();
+})();
+
+$("#svc").onchange = load;
+[$("#from"), $("#to")].forEach(el => el.onchange = () => {
+  $$("#presets button").forEach(b => b.classList.remove("on"));
+  load();
+});
+$("#key").onchange = async () => { if (await catalog()) load(); };
+$$("#presets button").forEach(b => b.onclick = () => {
+  $$("#presets button").forEach(x => x.classList.remove("on"));
+  b.classList.add("on");
+  preset(b.dataset.d);
+  load();
+});
+$$(".raw-h button").forEach(b => b.onclick = () => {
+  $$(".raw-h button").forEach(x => x.classList.remove("on"));
+  b.classList.add("on");
+  showRaw();
+});
+</script>
+</body>
+</html>

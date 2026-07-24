@@ -319,3 +319,24 @@ class TestErrorContract:
     async def test_respeta_el_trace_id_entrante(self, client):
         resp = await client.get("/health/live", headers={"X-Request-Id": "mi-trace-123"})
         assert resp.headers["X-Trace-Id"] == "mi-trace-123"
+
+
+class TestDemoPage:
+    """La pagina de demo es un extra para mostrar el dominio, no parte del
+    producto. Se testea que exista y que no interfiera con la API."""
+
+    async def test_la_pagina_se_sirve(self, client):
+        resp = await client.get("/demo")
+        assert resp.status_code == 200
+        assert "text/html" in resp.headers["content-type"]
+
+    async def test_no_aparece_en_el_openapi(self, client):
+        """No debe ensuciar el contrato publico de la API."""
+        schema = (await client.get("/openapi.json")).json()
+        assert "/demo" not in schema["paths"]
+
+    async def test_no_requiere_autenticacion(self, client):
+        """La pagina en si es publica; las llamadas que hace desde el browser
+        si llevan la API key."""
+        resp = await client.get("/demo")
+        assert resp.status_code == 200

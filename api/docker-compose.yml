@@ -83,5 +83,54 @@ services:
     profiles: ["seed"]
     restart: "no"
 
+  # ── Stack de observabilidad ──
+  #
+  # Perfil separado: `docker compose --profile observability up -d`
+  # No arranca por defecto para no gastar recursos en el ciclo normal.
+  #
+  # En AWS este rol lo cumple CloudWatch —las metricas de ALB, RDS y ECS solo
+  # existen ahi— pero la app expone /metrics en formato Prometheus, asi que
+  # Grafana puede leer ambas fuentes. Ver docs/OBSERVABILITY.md.
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=6h
+      - --web.enable-lifecycle
+    ports:
+      - "9090:9090"
+    volumes:
+      - ../observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../observability/prometheus/rules:/etc/prometheus/rules:ro
+      - promdata:/prometheus
+    depends_on:
+      - api
+    profiles: ["observability"]
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    ports:
+      - "3000:3000"
+    environment:
+      # Sin login para la demo local. En cualquier otro contexto esto
+      # seria inaceptable.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_USERS_DEFAULT_THEME: dark
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/slo-dashboard.json
+      GF_FEATURE_TOGGLES_ENABLE: publicDashboards
+    volumes:
+      - ../observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ../observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafanadata:/var/lib/grafana
+    depends_on:
+      - prometheus
+    profiles: ["observability"]
+
 volumes:
   pgdata:
+  promdata:
+  grafanadata:
