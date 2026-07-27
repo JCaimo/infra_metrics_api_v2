@@ -182,6 +182,23 @@ module "observability" {
   tags = local.tags
 }
 
+module "cloudfront" {
+  source = "../../modules/cloudfront"
+
+  name_prefix        = local.name_prefix
+  origin_domain_name = module.alb.alb_dns_name
+
+  origin_protocol_policy = module.alb.tls_enabled ? "https-only" : "http-only"
+
+  # TTL mas largo en demo: como el trafico de prueba es esporadico, no hay
+  # riesgo real de servir datos viejos, y asi se ve mejor el efecto del
+  # cache al repetir la misma consulta un rato despues.
+  edge_cache_ttl_seconds = 60
+  price_class            = "PriceClass_100"
+
+  tags = local.tags
+}
+
 module "codedeploy" {
   source = "../../modules/codedeploy"
 

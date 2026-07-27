@@ -1,6 +1,16 @@
 output "api_url" {
-  description = "URL publica de la API"
+  description = "URL publica de la API - via CloudFront, no directo al ALB"
+  value       = module.cloudfront.api_url
+}
+
+output "alb_direct_url" {
+  description = "URL directa del ALB. Solo para debug: el security group ya no la deja pasar desde afuera de CloudFront."
   value       = module.alb.api_url
+}
+
+output "cloudfront_distribution_id" {
+  description = "Para invalidar cache manualmente: aws cloudfront create-invalidation --distribution-id <esto> --paths '/*'"
+  value       = module.cloudfront.distribution_id
 }
 
 output "tls_enabled" {

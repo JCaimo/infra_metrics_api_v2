@@ -318,7 +318,7 @@ scripts/
 | Resiliencia sin cache | Verificada: con Redis caído la API responde 200 |
 | Deploy real en AWS | **Pendiente** |
 | Load test a 10k RPS | **Pendiente** — requiere el deploy |
-| CloudFront delante del ALB | **Diseñado en COST.md, no implementado** |
+| CloudFront delante del ALB | **Implementado** — `iac/modules/cloudfront/` |
 
 Los números de dimensionamiento (tasks, conexiones, costo) son **cálculos
 reproducibles** con un ancla medida en latencia. Cada documento indica

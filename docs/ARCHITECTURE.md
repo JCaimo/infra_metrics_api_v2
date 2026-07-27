@@ -168,6 +168,49 @@ externa, se agrega el NAT en ese momento.
 > El endpoint de **S3 es obligatorio** aunque no parezca: ECR guarda las capas
 > de imagen en S3. Sin él, el pull falla aunque estén los endpoints de ECR.
 
+### 4b. CloudFront delante del ALB — sin duplicar el WAF
+
+El cálculo de costo (`COST.md`) mostró algo contraintuitivo: el WAF cuesta
+23 veces más que todo el cómputo junto, porque cobra por request
+inspeccionada. Con 10k RPS eso son ~$15.768/mes.
+
+CloudFront resuelve esto absorbiendo tráfico en el edge **antes** de que
+llegue al WAF — no reemplazando al WAF, sino reduciendo cuánto tráfico lo
+toca.
+
+**La decisión clave: el WAF no se mueve a CloudFront.** Un WAF con scope
+`CLOUDFRONT` tiene que crearse en `us-east-1` sin importar en qué región
+esté el resto de la infraestructura — eso exige un segundo provider
+aliased y, peor, un segundo WAF (cobrando dos veces: una vez en el ALB, otra
+en CloudFront). En cambio, el WAF se queda exactamente donde estaba, en el
+ALB, y CloudFront simplemente le manda menos tráfico. Mismo ahorro
+($15.768 → ~$6.307, con 60% de aciertos de cache en el edge), la mitad de
+la complejidad.
+
+**Qué se cachea y qué no.** Solo dos rutas de lectura —`/availability` y
+`/timeline`— con un TTL fijo de 60 segundos. Todo lo demás (escrituras,
+health checks, métricas, la página de demo) no se cachea, por defecto: la
+opción segura es no cachear algo que no debería, no al revés.
+
+**Un detalle de seguridad que casi se pasa por alto:** la API key va
+incluida en la clave de cache de CloudFront. Sin esto, una respuesta
+cacheada con una key válida podría servirse a un cliente con una key
+inválida o sin key — el acierto de cache nunca pasa por el origen, así que
+nunca se vuelve a autenticar. Con la key en la clave, un cliente distinto
+simplemente no encuentra nada en cache y sigue de largo hasta el origen,
+donde sí se valida.
+
+**Y el security group del ALB ahora solo acepta tráfico desde los edge
+locations de CloudFront** (vía el prefix list administrado por AWS
+`com.amazonaws.global.cloudfront.origin-facing`), no desde cualquier IP.
+Alguien que intente saltarse el cache pegándole directo al balanceador ya
+ni siquiera llega a la capa de aplicación.
+
+**Sin dominio propio, sin problema.** CloudFront tiene su propio
+certificado por defecto (`*.cloudfront.net`), así que el cliente final
+sigue viendo HTTPS aunque el ALB de origen no tenga certificado — el tramo
+público es el que importa, y ese lo cubre CloudFront solo.
+
 ### 5. RDS sobre Aurora
 
 Aurora falla sobre más rápido (~30 s vs ~90 s) y escala mejor, pero cuesta
@@ -275,7 +318,6 @@ Postgres, y un rango grande **degrada la granularidad** en vez de rechazar.
 
 | Decisión | Motivo |
 |---|---|
-| **CloudFront** | Ahorraría ~$9.200/mes de WAF (`COST.md`). Diseñado pero no implementado por tiempo. **Es lo primero que agregaría.** |
 | **PgBouncer / RDS Proxy** | Ahorraría ~$554/mes y permitiría bajar a `r6g.large`. Agrega un componente que operar; a esta escala no se justifica todavía |
 | **OpenTelemetry / X-Ray** | El código tiene el hook (`otel_enabled`), pero con un solo servicio el distributed tracing aporta poco. Con 3+ servicios sería prioritario |
 | **Multi-región** | El SLO de 99.9% se cumple con Multi-AZ. Multi-región es para 99.99%, y multiplica costo y complejidad |

@@ -14,26 +14,36 @@ terraform {
 
 # --- Security Groups ---
 
+# Prefijo administrado por AWS con los rangos de IP de los edge locations
+# de CloudFront. Referenciarlo por nombre (no por ID hardcodeado) hace que
+# funcione igual en cualquier cuenta y se actualice solo si AWS cambia los
+# rangos.
+data "aws_ec2_managed_prefix_list" "cloudfront" {
+  name = "com.amazonaws.global.cloudfront.origin-facing"
+}
+
 resource "aws_security_group" "alb" {
   name_prefix = "${var.name_prefix}-alb-"
-  description = "ALB: acepta HTTPS publico"
+  description = "ALB: solo acepta trafico publico via CloudFront"
   vpc_id      = var.vpc_id
 
+  # Solo CloudFront puede llegar a los puertos publicos. Un cliente que
+  # intente pegarle directo al ALB, saltandose el cache de borde, se
+  # encuentra con esto en vez de una respuesta.
   ingress {
-    description = "HTTPS desde internet"
-    from_port   = 443
-    to_port     = 443
-    protocol    = "tcp"
-    cidr_blocks = ["0.0.0.0/0"]
+    description     = "HTTPS solo desde los edge locations de CloudFront"
+    from_port       = 443
+    to_port         = 443
+    protocol        = "tcp"
+    prefix_list_ids = [data.aws_ec2_managed_prefix_list.cloudfront.id]
   }
 
   ingress {
-    # AWS solo permite ASCII en las descripciones de reglas de security group.
-    description = "HTTP desde internet"
-    from_port   = 80
-    to_port     = 80
-    protocol    = "tcp"
-    cidr_blocks = ["0.0.0.0/0"]
+    description     = "HTTP solo desde CloudFront (redirige a HTTPS)"
+    from_port       = 80
+    to_port         = 80
+    protocol        = "tcp"
+    prefix_list_ids = [data.aws_ec2_managed_prefix_list.cloudfront.id]
   }
 
   # Listeners de test para blue-green: 8443 con TLS, 8080 sin TLS.

@@ -182,6 +182,24 @@ module "observability" {
   tags = local.tags
 }
 
+module "cloudfront" {
+  source = "../../modules/cloudfront"
+
+  name_prefix        = local.name_prefix
+  origin_domain_name = module.alb.alb_dns_name
+
+  # Si hay certificado propio en el ALB, CloudFront tambien habla HTTPS con
+  # el origen. Sin certificado (demo), habla HTTP puertas adentro — el
+  # tramo publico sigue siendo HTTPS via el certificado por defecto de
+  # CloudFront.
+  origin_protocol_policy = module.alb.tls_enabled ? "https-only" : "http-only"
+
+  edge_cache_ttl_seconds = 60
+  price_class            = "PriceClass_100"
+
+  tags = local.tags
+}
+
 module "codedeploy" {
   source = "../../modules/codedeploy"
 

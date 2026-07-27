@@ -1,6 +1,15 @@
 output "api_url" {
-  description = "URL publica de la API"
+  description = "URL publica de la API - via CloudFront, no directo al ALB"
+  value       = module.cloudfront.api_url
+}
+
+output "alb_direct_url" {
+  description = "URL directa del ALB, solo para debug"
   value       = module.alb.api_url
+}
+
+output "cloudfront_distribution_id" {
+  value = module.cloudfront.distribution_id
 }
 
 output "tls_enabled" {

@@ -42,27 +42,46 @@ cualquier costo por unidad se multiplica de forma brutal.
 **Lo que NO funciona**: sacar el WAF. Es exposición pública a internet; el WAF
 es la primera línea contra SQLi, bots y abuso. No es negociable.
 
-**Lo que sí funciona**: poner CloudFront adelante y asociar el WAF ahí. La API
-sirve datos altamente cacheables (ventanas históricas inmutables), así que
-CloudFront absorbe una fracción grande del tráfico en el edge y sólo el resto
-llega al WAF regional.
+**Lo que sí funciona**: poner CloudFront adelante para que absorba tráfico en
+el edge antes de que llegue al WAF. El WAF **no se mueve** a CloudFront — se
+queda exactamente donde estaba, en el ALB. Un WAF con scope `CLOUDFRONT`
+exige crearse en `us-east-1` sin importar la región del resto de la
+infraestructura, lo que hubiera requerido un segundo provider aliased y, peor,
+un segundo WAF cobrando aparte. Dejando el WAF regional intacto y solo
+reduciendo cuánto tráfico lo alcanza, se logra el mismo ahorro con la mitad
+de la complejidad.
 
 ```
 Con 60% de hit rate en el edge:
-  WAF inspecciona 40% de 26.280M = 10.512M  →  $6.307
-  CloudFront requests + transfer            →  $  240
-  ─────────────────────────────────────────────────────
-  Ahorro neto                                  $9.221/mes
+  WAF (sin moverse, en el ALB) inspecciona 40% de 26.280M = 10.512M  →  $6.307
+  CloudFront requests + transfer                                     →  $  240
+  ──────────────────────────────────────────────────────────────────────────
+  Ahorro neto                                                           $9.221/mes
 ```
 
-**Trade-off asumido**: invalidar cache en CloudFront es más lento y más
-engorroso que en Redis. Por eso sólo se cachean en el edge las rutas con
-`meta.source = precomputed` — datos inmutables por definición, donde la
-invalidación nunca hace falta. Las ventanas abiertas pasan de largo con
-`Cache-Control: no-store`.
+**Qué se cachea**: dos rutas de lectura (`/availability` y `/timeline`), con
+un TTL fijo de 60 segundos — no basado en `Cache-Control` del origen, porque
+la aplicación todavía no emite ese header. Es la primera mejora pendiente:
+que el endpoint de disponibilidad mande `Cache-Control` con el mismo criterio
+que ya usa para Redis (24h si `meta.source` es `precomputed`, 30s si es
+`mixed` o `realtime`), y que la política de cache de CloudFront pase a
+respetar eso en vez de un TTL fijo.
 
-> Esta decisión **no está implementada en el Terraform actual**. Es la primera
-> cosa que agregaría con más tiempo, y está identificada como tal.
+**Trade-off asumido con el TTL fijo de 60s**: en el peor caso, un dato que en
+Redis tendría 24 horas de vida útil (una ventana ya cerrada) puede quedar
+"atascado" en el edge por hasta 60 segundos de más si cambia justo después de
+cachearse — en la práctica irrelevante para datos que por definición no
+cambian, pero es una imprecisión del diseño actual que vale la pena nombrar.
+
+**Un detalle de seguridad no negociable**: la API key va en la clave de cache.
+Sin eso, un acierto de cache serviría la respuesta de una key válida a un
+cliente con una key distinta o inválida, sin volver a autenticar — el acierto
+nunca toca el origen. Con la key en la clave, eso no puede pasar.
+
+**Implementado en `iac/modules/cloudfront/`.** El security group del ALB
+además ahora solo acepta tráfico desde los edge locations de CloudFront (vía
+el prefix list administrado por AWS), así que nadie puede saltarse el cache
+pegándole directo al balanceador.
 
 ### 2.2 Sampling de logs de acceso
 
